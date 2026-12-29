@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   SRC_DIR: src
 
@@ -28,43 +32,47 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          set -o pipefail
+          mkdir -p diag
           export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update -y
+          sudo apt-get update -y 2>&1 | tee diag/10_apt.log
           sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-pyelftools qemu-utils re2c rsync scons \
-            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd lz4
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd lz4 2>&1 | tee -a diag/10_apt.log
 
       - name: Clone destan19/zwrt-fcm source
         run: |
-          git clone --depth 1 --branch main https://github.com/destan19/zwrt-fcm.git src
+          set -o pipefail
+          git clone --depth 1 --branch main https://github.com/destan19/zwrt-fcm.git src 2>&1 | tee diag/20_clone.log
           cd src
-          git rev-parse HEAD | tee ../upstream_commit.txt
-          ls -la feeds.conf target/linux/zte/profiles/fcm.mk target/linux/zte/zx279133/config-7.3
-          grep -n "Device/zte-xgpon-onu-nand-ubi" target/linux/zte/image/pon-onus.mk
+          git rev-parse HEAD | tee ../diag/UPSTREAM_COMMIT.txt
+          ls -la feeds.conf target/linux/zte/profiles/fcm.mk target/linux/zte/zx279133/config-7.3 2>&1 | tee ../diag/20_ls.log
+          grep -n "Device/zte-xgpon-onu-nand-ubi" target/linux/zte/image/pon-onus.mk 2>&1 | tee ../diag/20_grep.log
 
       - name: Inject F7615TV3 V3.0 and V3.1 board files
         run: |
           cp boards/zte_f7615tv3.mk boards/zte_f7615tv3_v31.mk src/target/linux/zte/image/boards/community/
           cp dts/zx279133-zte-f7615tv3.dts dts/zx279133-zte-f7615tv3-v31.dts src/target/linux/zte/files/arch/arm64/boot/dts/zte/
-          grep -E "compatible|model" src/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-f7615tv3-v31.dts | head -n 4
+          grep -E "compatible|model" src/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-f7615tv3-v31.dts | head -n 4 | tee diag/30_dts_grep.log
 
       - name: Ensure kernel CMDLINE includes UBI root (CONFIG_CMDLINE_FORCE=y)
         run: |
           CFG=src/target/linux/zte/zx279133/config-7.3
           sed -i 's#^CONFIG_CMDLINE="\(.*\)"#CONFIG_CMDLINE="\1 ubi.mtd=ubi root=/dev/ubiblock0_0"#' "$CFG"
-          grep '^CONFIG_CMDLINE=' "$CFG"
+          grep '^CONFIG_CMDLINE=' "$CFG" | tee diag/40_cmdline.log
 
       - name: Update and install feeds (including fanchmwrt)
         run: |
+          set -o pipefail
           cd src
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-          echo "=== Feed search for FCM packages ==="
-          ./scripts/feeds list | grep -E 'fwxd|luci-app-fwx-appfilter|luci-app-fwx-traffic-stat|fanchmwrt' | head -n 20 || true
+          (./scripts/feeds update -a 2>&1 | tee ../diag/50_feeds_update.log)
+          (./scripts/feeds install -a 2>&1 | tee ../diag/51_feeds_install.log)
+          (./scripts/feeds list | grep -E 'fwxd|luci-app-fwx-appfilter|luci-app-fwx-traffic-stat|fanchmwrt' | head -n 30 > ../diag/52_feeds_list.log) || true
+          cat ../diag/52_feeds_list.log
 
       - name: Configure .config for both F7615TV3 profiles with FCM packages
         run: |
@@ -77,49 +85,59 @@ jobs:
           for p in $FCM_PKGS; do
             echo "CONFIG_PACKAGE_${p}=y" >> .config
           done
-          make defconfig
-          echo "=== Verify target profiles enabled ==="
-          grep -E 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3' .config
-          echo "=== Verify core FCM packages enabled (=y) ==="
+          make defconfig > ../diag/60_defconfig.log 2>&1 || { cat ../diag/60_defconfig.log; exit 1; }
+          echo "=== Verify target profiles enabled ===" | tee ../diag/61_check.log
+          grep -E 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3' .config | tee -a ../diag/61_check.log
+          echo "=== Verify core FCM packages enabled (=y) ===" | tee -a ../diag/61_check.log
           MISSING=""
           for p in fwxd kmod-fwx libfwx_common luci-theme-fanchmwrt luci-app-fwx-appfilter luci-app-fwx-dashboard luci-app-fwx-traffic-stat luci-app-fwx-urlfilter luci-app-fwx-user luci-app-fwx-qos luci-app-fwx-wireless; do
             if grep -q "^CONFIG_PACKAGE_${p}=y$" .config; then
-              echo "OK: CONFIG_PACKAGE_${p}=y"
+              echo "OK: CONFIG_PACKAGE_${p}=y" | tee -a ../diag/61_check.log
             else
-              echo "MISSING: ${p}"
+              echo "MISSING: ${p}" | tee -a ../diag/61_check.log
               MISSING="$MISSING $p"
             fi
           done
+          echo "=== Scan any FCM packages that defconfig dropped ===" >> ../diag/61_check.log
+          for p in $FCM_PKGS; do
+            if ! grep -q "^CONFIG_PACKAGE_${p}=" .config; then
+              echo "DROPPED_FROM_CONFIG: ${p}" >> ../diag/61_check.log
+            fi
+          done
+          cp .config ../diag/config.snapshot
+          tail -n 20 ../diag/61_check.log
           if [ -n "$MISSING" ]; then
             echo "Core FCM packages were not selected:$MISSING"
             exit 1
           fi
-          cp .config ../final_config.snapshot
 
       - name: Compile firmware (toolchain + kernel + rootfs once, two board images)
         run: |
+          set -o pipefail
           cd src
-          make download -j$(nproc)
-          echo "=== Starting build at $(date -u) ==="
-          if ! make -j$(nproc); then
-            echo "Parallel build failed, retrying serially to capture exact error:"
-            make -j1 V=s
+          make download -j$(nproc) > ../diag/70_download.log 2>&1 || { echo "make download failed"; tail -n 80 ../diag/70_download.log; exit 1; }
+          echo "=== Starting build at $(date -u) ===" | tee ../diag/71_build.log
+          if ! make -j$(nproc) >> ../diag/71_build.log 2>&1; then
+            echo "Parallel build failed, retrying serially to capture exact error:" | tee -a ../diag/71_build.log
+            make -j1 V=s >> ../diag/71_build.log 2>&1 || true
+            echo "Build failed, see diag release"
+            tail -n 120 ../diag/71_build.log
             exit 1
           fi
-          echo "=== Build finished at $(date -u) ==="
-          ls -lh bin/targets/zte/zx279133/
+          echo "=== Build finished at $(date -u) ===" | tee -a ../diag/71_build.log
+          ls -lh bin/targets/zte/zx279133/ | tee ../diag/72_output_ls.log
 
       - name: Collect artifacts and verify sysupgrade contents
         run: |
           cd src
           mkdir -p ../out
-          for f in bin/targets/zte/zx279133/*f7615tv3*initramfs* bin/targets/zte/zx279133/*f7615tv3*sysupgrade*; do
+          for f in bin/targets/zte/zx279133/*f7615tv3*initramfs* bin/targets/zte/zx279133/*f7615tv3*sysupgrade* bin/targets/zte/zx279133/*manifest*; do
             if [ -f "$f" ]; then
               cp "$f" ../out/
             fi
           done
           cd ../out
-          cp ../upstream_commit.txt ./UPSTREAM_COMMIT.txt
+          cp ../diag/UPSTREAM_COMMIT.txt ./UPSTREAM_COMMIT.txt
           sha256sum *.itb *.bin UPSTREAM_COMMIT.txt > sha256sums.txt
           echo "=== Collected files ==="
           ls -lh
@@ -127,14 +145,14 @@ jobs:
           for f in *sysupgrade*.bin; do
             echo "--- $f ---"
             tar -tvf "$f"
-          done
+          done | tee ../diag/80_sysupgrade_tar_check.log
           count=$(find . -maxdepth 1 -name '*sysupgrade*.bin' | wc -l)
           if [ "$count" -lt 2 ]; then
             echo "ERROR: expected sysupgrade for both profiles, found $count"
             exit 1
           fi
           cd ..
-          tar -czf config-and-info.tar.gz final_config.snapshot upstream_commit.txt
+          tar -czf config-and-info.tar.gz diag/config.snapshot diag/UPSTREAM_COMMIT.txt diag/61_check.log diag/80_sysupgrade_tar_check.log diag/72_output_ls.log
 
       - name: Upload build artifacts to workflow artifact
         uses: actions/upload-artifact@v4
@@ -164,6 +182,8 @@ jobs:
             每批均包含：
             - `*-initramfs.itb`：TFTP 内存试跑包（不写闪存，断电重启回原系统，用于先验证网口/Wi-Fi/光口）
             - `*-squashfs-sysupgrade.bin`：持久化刷机包（仅写 `0x1700000` 之后的 kernel 与 `0x2700000` 之后的 ubi，所有校准分区只读保护）
+            - `*-manifest`：固件内置软件包清单（含 FCM 全部插件版本，可用于离线核验）
+            - `sha256sums.txt`：SHA-256 校验清单
 
             ## 安全警告
             1. **绝不混刷两批固件**：`vid=14` 只能用 `zte_f7615tv3_v31`，`vid=142` 只能用 `zte_f7615tv3`。
@@ -175,3 +195,64 @@ jobs:
           files: |
             out/*
             config-and-info.tar.gz
+
+      - name: Upload diagnostic logs to public prerelease on failure
+        if: failure()
+        run: |
+          mkdir -p diag_out
+          {
+            echo "# Build #${{ github.run_number }} Diagnostic Report (FAILED)"
+            echo ""
+            echo "Repository commit: ${{ github.sha }}"
+            for f in diag/61_check.log diag/20_ls.log diag/20_grep.log; do
+              if [ -f "$f" ]; then
+                echo ""
+                echo "## $f"
+                echo '```'
+                tail -n 60 "$f"
+                echo '```'
+              fi
+            done
+            for f in diag/50_feeds_update.log diag/51_feeds_install.log diag/60_defconfig.log; do
+              if [ -f "$f" ]; then
+                echo ""
+                echo "## $f (tail)"
+                echo '```'
+                tail -n 50 "$f"
+                echo '```'
+              fi
+            done
+            if [ -f diag/71_build.log ]; then
+              echo ""
+              echo "## Build log tail (last 160 lines)"
+              echo '```'
+              tail -n 160 diag/71_build.log
+              echo '```'
+            fi
+            echo ""
+            echo "## Upstream build logs (src/logs summary)"
+            if [ -d src/logs ]; then
+              find src/logs -type f -name '*.txt' | head -n 5 | while read lf; do
+                echo "### $lf"
+                echo '```'
+                tail -n 40 "$lf"
+                echo '```'
+              done
+            else
+              echo "No src/logs directory (failure happened before package compilation)"
+            fi
+          } > diag_out/summary.md
+          cp -r diag diag_out/diag_full || true
+          tar -czf diag_out/logs-bundle.tar.gz diag_out/diag_full diag_out/summary.md || true
+
+      - name: Publish failure logs Release
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: diag-${{ github.run_number }}
+          name: Diag Build #${{ github.run_number }} (FAILED logs)
+          prerelease: true
+          body_path: diag_out/summary.md
+          files: |
+            diag_out/logs-bundle.tar.gz
+            diag_out/summary.md
