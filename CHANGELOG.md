@@ -1,5 +1,9 @@
 # 更新日志（CHANGELOG）
 
+## v1.1（构建 #3）
+
+- 修复构建 #2 只编出 V3.1 一套固件的问题：OpenWrt 的目标设备选择是单选 choice，改用多设备配置（`CONFIG_TARGET_MULTI_PROFILE` + `CONFIG_TARGET_DEVICE_*`），一次构建同时产出 V3.0 与 V3.1 两套镜像。
+
 ## v1.0（构建 #1 初始适配）
 
 - 新增中兴 **ZXHN F7615TV3** 双硬件批次支持：
