@@ -77,19 +77,29 @@ jobs:
       - name: Configure .config for both F7615TV3 profiles with FCM packages
         run: |
           cd src
+          # OpenWrt target device selection is a single-choice choice; to build two devices in one run use CONFIG_TARGET_MULTI_PROFILE
           echo "CONFIG_TARGET_zte=y" > .config
           echo "CONFIG_TARGET_zte_zx279133=y" >> .config
-          echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3=y" >> .config
-          echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3_v31=y" >> .config
+          echo "CONFIG_TARGET_MULTI_PROFILE=y" >> .config
+          echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7615tv3=y" >> .config
+          echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7615tv3_v31=y" >> .config
           FCM_PKGS="fwxd kmod-fwx libfwx_common luci-theme-fanchmwrt luci-app-fwx-appfilter luci-app-fwx-dashboard luci-app-fwx-feature luci-app-fwx-macfilter luci-app-fwx-network luci-app-fwx-record luci-app-fwx-resources luci-app-fwx-user luci-app-fwx-dashboard-setting luci-app-fwx-session-stat luci-app-fwx-user-record luci-app-fwx-system luci-app-fwx-mac-blacklist luci-app-fwx-record-whitelist luci-app-fwx-wireless luci-app-fwx-traffic-stat luci-app-fwx-qos luci-app-fwx-topology luci-app-fwx-urlfilter luci-app-ddns luci-app-upnp luci-app-autoreboot luci-app-wol block-mount coremark kmod-tun kmod-nf-nathelper kmod-nf-nathelper-extra kmod-ipt-raw kmod-nf-conntrack-netlink kmod-inet-diag kmod-nft-tproxy kmod-wireguard kmod-fs-ksmbd luci-app-uhttpd kmod-usb-storage kmod-usb-core kmod-fs-vfat kmod-fs-ext4 px5g-standalone kmod-nft-socket kmod-netlink-diag ip-full"
           for p in $FCM_PKGS; do
             echo "CONFIG_PACKAGE_${p}=y" >> .config
           done
           make defconfig > ../diag/60_defconfig.log 2>&1 || { cat ../diag/60_defconfig.log; exit 1; }
           echo "=== Verify target profiles enabled ===" | tee ../diag/61_check.log
-          grep -E 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3' .config | tee -a ../diag/61_check.log
+          grep -E 'CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7615tv3' .config | tee -a ../diag/61_check.log
           echo "=== Verify core FCM packages enabled (=y) ===" | tee -a ../diag/61_check.log
           MISSING=""
+          for d in zte_f7615tv3 zte_f7615tv3_v31; do
+            if grep -q "^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${d}=y$" .config; then
+              echo "OK: DEVICE ${d}" | tee -a ../diag/61_check.log
+            else
+              echo "MISSING: DEVICE ${d}" | tee -a ../diag/61_check.log
+              MISSING="$MISSING DEVICE:${d}"
+            fi
+          done
           for p in fwxd kmod-fwx libfwx_common luci-theme-fanchmwrt luci-app-fwx-appfilter luci-app-fwx-dashboard luci-app-fwx-traffic-stat luci-app-fwx-urlfilter luci-app-fwx-user luci-app-fwx-qos luci-app-fwx-wireless; do
             if grep -q "^CONFIG_PACKAGE_${p}=y$" .config; then
               echo "OK: CONFIG_PACKAGE_${p}=y" | tee -a ../diag/61_check.log
@@ -107,7 +117,7 @@ jobs:
           cp .config ../diag/config.snapshot
           tail -n 20 ../diag/61_check.log
           if [ -n "$MISSING" ]; then
-            echo "Core FCM packages were not selected:$MISSING"
+            echo "Required config entries missing:$MISSING"
             exit 1
           fi
 
