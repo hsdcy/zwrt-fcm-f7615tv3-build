@@ -1,0 +1,177 @@
+name: Build ZWRT + FCM for F7615TV3 (V3.0 & V3.1)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+env:
+  SRC_DIR: src
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/powershell || true
+          sudo rm -rf /opt/microsoft /usr/share/swift /usr/local/.ghcup || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd lz4
+
+      - name: Clone destan19/zwrt-fcm source
+        run: |
+          git clone --depth 1 --branch main https://github.com/destan19/zwrt-fcm.git src
+          cd src
+          git rev-parse HEAD | tee ../upstream_commit.txt
+          ls -la feeds.conf target/linux/zte/profiles/fcm.mk target/linux/zte/zx279133/config-7.3
+          grep -n "Device/zte-xgpon-onu-nand-ubi" target/linux/zte/image/pon-onus.mk
+
+      - name: Inject F7615TV3 V3.0 and V3.1 board files
+        run: |
+          cp boards/zte_f7615tv3.mk boards/zte_f7615tv3_v31.mk src/target/linux/zte/image/boards/community/
+          cp dts/zx279133-zte-f7615tv3.dts dts/zx279133-zte-f7615tv3-v31.dts src/target/linux/zte/files/arch/arm64/boot/dts/zte/
+          grep -E "compatible|model" src/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-f7615tv3-v31.dts | head -n 4
+
+      - name: Ensure kernel CMDLINE includes UBI root (CONFIG_CMDLINE_FORCE=y)
+        run: |
+          CFG=src/target/linux/zte/zx279133/config-7.3
+          sed -i 's#^CONFIG_CMDLINE="\(.*\)"#CONFIG_CMDLINE="\1 ubi.mtd=ubi root=/dev/ubiblock0_0"#' "$CFG"
+          grep '^CONFIG_CMDLINE=' "$CFG"
+
+      - name: Update and install feeds (including fanchmwrt)
+        run: |
+          cd src
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          echo "=== Feed search for FCM packages ==="
+          ./scripts/feeds list | grep -E 'fwxd|luci-app-fwx-appfilter|luci-app-fwx-traffic-stat|fanchmwrt' | head -n 20 || true
+
+      - name: Configure .config for both F7615TV3 profiles with FCM packages
+        run: |
+          cd src
+          echo "CONFIG_TARGET_zte=y" > .config
+          echo "CONFIG_TARGET_zte_zx279133=y" >> .config
+          echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3=y" >> .config
+          echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3_v31=y" >> .config
+          FCM_PKGS="fwxd kmod-fwx libfwx_common luci-theme-fanchmwrt luci-app-fwx-appfilter luci-app-fwx-dashboard luci-app-fwx-feature luci-app-fwx-macfilter luci-app-fwx-network luci-app-fwx-record luci-app-fwx-resources luci-app-fwx-user luci-app-fwx-dashboard-setting luci-app-fwx-session-stat luci-app-fwx-user-record luci-app-fwx-system luci-app-fwx-mac-blacklist luci-app-fwx-record-whitelist luci-app-fwx-wireless luci-app-fwx-traffic-stat luci-app-fwx-qos luci-app-fwx-topology luci-app-fwx-urlfilter luci-app-ddns luci-app-upnp luci-app-autoreboot luci-app-wol block-mount coremark kmod-tun kmod-nf-nathelper kmod-nf-nathelper-extra kmod-ipt-raw kmod-nf-conntrack-netlink kmod-inet-diag kmod-nft-tproxy kmod-wireguard kmod-fs-ksmbd luci-app-uhttpd kmod-usb-storage kmod-usb-core kmod-fs-vfat kmod-fs-ext4 px5g-standalone kmod-nft-socket kmod-netlink-diag ip-full"
+          for p in $FCM_PKGS; do
+            echo "CONFIG_PACKAGE_${p}=y" >> .config
+          done
+          make defconfig
+          echo "=== Verify target profiles enabled ==="
+          grep -E 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615tv3' .config
+          echo "=== Verify core FCM packages enabled (=y) ==="
+          MISSING=""
+          for p in fwxd kmod-fwx libfwx_common luci-theme-fanchmwrt luci-app-fwx-appfilter luci-app-fwx-dashboard luci-app-fwx-traffic-stat luci-app-fwx-urlfilter luci-app-fwx-user luci-app-fwx-qos luci-app-fwx-wireless; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y$" .config; then
+              echo "OK: CONFIG_PACKAGE_${p}=y"
+            else
+              echo "MISSING: ${p}"
+              MISSING="$MISSING $p"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "Core FCM packages were not selected:$MISSING"
+            exit 1
+          fi
+          cp .config ../final_config.snapshot
+
+      - name: Compile firmware (toolchain + kernel + rootfs once, two board images)
+        run: |
+          cd src
+          make download -j$(nproc)
+          echo "=== Starting build at $(date -u) ==="
+          if ! make -j$(nproc); then
+            echo "Parallel build failed, retrying serially to capture exact error:"
+            make -j1 V=s
+            exit 1
+          fi
+          echo "=== Build finished at $(date -u) ==="
+          ls -lh bin/targets/zte/zx279133/
+
+      - name: Collect artifacts and verify sysupgrade contents
+        run: |
+          cd src
+          mkdir -p ../out
+          for f in bin/targets/zte/zx279133/*f7615tv3*initramfs* bin/targets/zte/zx279133/*f7615tv3*sysupgrade*; do
+            if [ -f "$f" ]; then
+              cp "$f" ../out/
+            fi
+          done
+          cd ../out
+          cp ../upstream_commit.txt ./UPSTREAM_COMMIT.txt
+          sha256sum *.itb *.bin UPSTREAM_COMMIT.txt > sha256sums.txt
+          echo "=== Collected files ==="
+          ls -lh
+          echo "=== Sysupgrade tar contents (kernel size limit 16 MiB = 16777216 bytes) ==="
+          for f in *sysupgrade*.bin; do
+            echo "--- $f ---"
+            tar -tvf "$f"
+          done
+          count=$(find . -maxdepth 1 -name '*sysupgrade*.bin' | wc -l)
+          if [ "$count" -lt 2 ]; then
+            echo "ERROR: expected sysupgrade for both profiles, found $count"
+            exit 1
+          fi
+          cd ..
+          tar -czf config-and-info.tar.gz final_config.snapshot upstream_commit.txt
+
+      - name: Upload build artifacts to workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-fcm-f7615tv3-images
+          path: |
+            out/*
+            config-and-info.tar.gz
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fcm-${{ github.run_number }}
+          name: ZWRT + FCM F7615TV3 Build #${{ github.run_number }} (V3.0 & V3.1)
+          generate_release_notes: false
+          body: |
+            ## 适用机型（刷前必须用 Telnet 核对 `vid` 与 `/proc/mtd`！）
+
+            本固件基于 `destan19/zwrt-fcm`（ZWRT + FCM 家长控制/流量统计）云编译，包含两套硬件批次的固件：
+
+            | 批次 | 文件标识 | 硬件批次 / 布局 | 2.5G PHY 复位 / Wi-Fi |
+            | --- | --- | --- | --- |
+            | 批次 A | `zte_f7615tv3` | HW V3.0 / `vid=142`（wlan @0x700000 2M） | gpio1.0 / MT7916 双 PCIe HIF |
+            | 批次 B | `zte_f7615tv3_v31` | HW V3.1 / `vid=14`（wlan @0x900000 4M，含 dbus） | RTL8221B gpio0.8 / MT7916 单 PCIe |
+
+            每批均包含：
+            - `*-initramfs.itb`：TFTP 内存试跑包（不写闪存，断电重启回原系统，用于先验证网口/Wi-Fi/光口）
+            - `*-squashfs-sysupgrade.bin`：持久化刷机包（仅写 `0x1700000` 之后的 kernel 与 `0x2700000` 之后的 ubi，所有校准分区只读保护）
+
+            ## 安全警告
+            1. **绝不混刷两批固件**：`vid=14` 只能用 `zte_f7615tv3_v31`，`vid=142` 只能用 `zte_f7615tv3`。
+            2. **首次刷机强烈建议先用内存版 TFTP 启动**，确认正常并完整备份原厂 `u-boot` / `parameter tags` / `wlan` / `usercfg` 等分区后再写持久化包。
+            3. TTL 串口参数 `115200 8N1`，**只接 3.3V TX / RX / GND，严禁接 VCC**，严禁刷写第三方 U-Boot。
+            4. 电话语音（POTS）在所有 ZWRT 固件中均不支持。
+
+            详细说明与更新记录请参阅仓库首页和 [`CHANGELOG.md`](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)。
+          files: |
+            out/*
+            config-and-info.tar.gz
